@@ -12,6 +12,35 @@
 
 Robot size, motor speed and track shape are assumptions. They are set in the script.
 
+## Code and hardware → simulation parameters
+
+| From `line_follower.ino` / the robot | Value | Simulation parameter | Source |
+|---|---|---|---|
+| IR sensors on A0–A7, `analogRead() < threshold` | threshold 500 | `val < 500` | code |
+| `forward()` PWM | 150 / 150 | `pwmL`, `pwmR` | code |
+| `turnLeft()` / `turnRight()` PWM | 120, one wheel reversed | `pwmL`, `pwmR` | code |
+| `delay(50)` + reads + `Serial.println` | ~60 ms loop | `Tctrl` | code (timing estimated) |
+| Pattern rules `B00011000`, `B11100000`, `B00000111` | same rules | `mode = 'original'` | code |
+| Sensor spacing / tape width | 12 mm / 19 mm | `rb.pitch`, `lineHalfW` | assumed |
+| Wheel track, motor speed, lag | 14 cm, 0.7 m/s at PWM 255, 80 ms | `rb.B`, `rb.vmax`, `rb.tau` | assumed |
+
+## Design changes suggested by the simulation
+
+This is a suggested fix, not tested on the robot. It replaces the `if` chain in `loop()`:
+
+```cpp
+int lastTurn = 1;   // global: 1 = left, -1 = right
+
+  if (pattern & B11000000)      { turnLeft();  lastTurn = 1;  }   // far left
+  else if (pattern & B00000011) { turnRight(); lastTurn = -1; }   // far right
+  else if (pattern & B00100000) { gentleLeft();  lastTurn = 1;  } // e.g. left 80, right 150
+  else if (pattern & B00000100) { gentleRight(); lastTurn = -1; } // e.g. left 150, right 80
+  else if (pattern & B00011000) { forward(); }                    // EITHER centre sensor
+  else { if (lastTurn > 0) turnLeft(); else turnRight(); }        // lost: search, don't stop
+```
+
+Also remove or slow the `Serial.println` (it adds ~10 ms per loop at 9600 baud), and reduce `delay(50)` to about 5 ms. A PID on the weighted line position (the third controller in the sim) is the next step after that.
+
 ## Run it
 
 ```matlab
