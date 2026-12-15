@@ -12,7 +12,7 @@
 %   3. Runs two controllers on the same robot and track:
 %        a) "Original":  the rules in line_follower.ino, exactly as written
 %           (8-bit pattern, forward / pivot left / pivot right / stop,
-%           50 ms loop).
+%           ~60 ms loop: delay(50) plus reads and Serial printing).
 %        b) "Fixed rules": the same rule-based idea with small changes:
 %           forward if EITHER centre sensor sees the line, gentle turns for
 %           the next sensors out, pivots only for the outer sensors, and
@@ -104,7 +104,9 @@ function res = run_robot(mode, trk, rb, halfW, Tsim)
     x = trk.x(i0); y = trk.y(i0);
     th = atan2(trk.y(i0+1) - trk.y(i0), trk.x(i0+1) - trk.x(i0));
     vl = 0; vr = 0; pwmL = 0; pwmR = 0;
-    Tctrl = 0.050;  if strcmp(mode, 'pid'), Tctrl = 0.010; end
+    % sketch loop: delay(50) + 8 analogRead (~0.9 ms) + Serial.println at
+    % 9600 baud (up to 10 characters ~ 10 ms) -> about 60 ms per loop
+    Tctrl = 0.060;  if strcmp(mode, 'pid'), Tctrl = 0.010; end
     nCtrl = round(Tctrl/dt);
     Kp = 40; Kd = 1.2; Ki = 0; base = 150; ePrev = 0; eInt = 0; lastSeen = 0; lastTurn = 1;
     nLog = 10; M = floor(N/nLog);
