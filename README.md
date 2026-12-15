@@ -13,3 +13,11 @@ Arduino code for a line-following robot with an 8-sensor IR array and a two-moto
 | File | What it is |
 |---|---|
 | `line_follower.ino` | Arduino sketch |
+
+## Simulation (added December 2026)
+
+A MATLAB simulation was added later, in December 2026, and is not part of the original project. It runs the robot on a test track with the sketch's exact rules, a fixed rule set and a PID controller. It found a gap in the original rules: when only one of the two centre sensors sees the line, no rule matches and the robot stops. The fixed rules and PID both complete the track; PID is the smoothest.
+
+![Line follower simulation](simulation/results/lfr_paths.png)
+
+Details, results and how to run it: [`simulation/`](simulation/README.md)
