@@ -12,7 +12,7 @@
 %   3. Runs two controllers on the same robot and track:
 %        a) "Original":  the rules in line_follower.ino, exactly as written
 %           (8-bit pattern, forward / pivot left / pivot right / stop,
-%           ~60 ms loop: delay(50) plus reads and Serial printing).
+%           ~51 ms loop: delay(50) plus 8 analogReads).
 %        b) "Fixed rules": the same rule-based idea with small changes:
 %           forward if EITHER centre sensor sees the line, gentle turns for
 %           the next sensors out, pivots only for the outer sensors, and
@@ -30,25 +30,15 @@ here   = fileparts(mfilename('fullpath'));
 outDir = fullfile(here, 'results');
 if ~exist(outDir, 'dir'), mkdir(outDir); end
 
-%% 1. Track: closed centre-line, points every ~2 mm
-trk = make_track();
-lineHalfW = 0.0095;                 % 19 mm wide electrical tape
+%% 1-2. Track, robot and timing (shared with the Simulink model)
+lfr_params;
 
-%% 2. Robot (assumed)
-rb.B      = 0.14;                   % wheel track [m]
-rb.vmax   = 0.70;                   % wheel speed at PWM 255 [m/s]
-rb.tau    = 0.08;                   % motor time constant [s]
-rb.sx     = 0.075;                  % sensor bar ahead of axle [m]
-rb.pitch  = 0.012;                  % sensor spacing [m]
-% sensor i (bit i, pin A(i)) lateral offset: bits 5-7 are on the LEFT
-% (the sketch turns left when they see the line), so bit 0 is far right.
-rb.sy     = ((0:7) - 3.5) * rb.pitch;   % +y = left of robot
-
-%% 3. Run both controllers
+%% 3. Run the three controllers
 Tsim = 40;
-resA = run_robot('original', trk, rb, lineHalfW, Tsim);
-resF = run_robot('fixed',    trk, rb, lineHalfW, Tsim);
-resB = run_robot('pid',      trk, rb, lineHalfW, Tsim);
+rng(5);
+resA = run_robot(1, trk, rb, pose0, Tloop_sketch, dt, Tsim);
+resF = run_robot(2, trk, rb, pose0, Tloop_sketch, dt, Tsim);
+resB = run_robot(3, trk, rb, pose0, Tloop_pid,    dt, Tsim);
 
 fprintf('\n--- Line follower simulation results (%.0f s run) ---\n', Tsim);
 report('Original sketch', resA, trk);
@@ -81,95 +71,23 @@ ylabel('Forward speed (m/s)'); xlabel('Time (s)'); grid on;
 exportgraphics(f2, fullfile(outDir, 'lfr_error_speed.png'), 'Resolution', 150);
 
 %% ---------------------------------------------------------------------
-function trk = make_track()
-% Rounded-rectangle loop with an S-bend on the top straight.
-    s = linspace(0, 2*pi, 4000)'; s(end) = [];
-    n = 4;  a = 1.10;  b = 0.70;
-    x = a * sign(cos(s)).*abs(cos(s)).^(2/n);
-    y = b * sign(sin(s)).*abs(sin(s)).^(2/n);
-    top = y > 0.5 & abs(x) < 0.6;
-    y(top) = y(top) - 0.12*sin(pi*(x(top) + 0.6)/0.6).^1 .* cos(pi*x(top)/1.2).^2;
-    % resample evenly
-    d = [0; cumsum(hypot(diff(x), diff(y)))];
-    L = d(end) + hypot(x(1)-x(end), y(1)-y(end));
-    si = (0:0.002:L-0.002)';
-    xx = interp1([d; L], [x; x(1)], si);  yy = interp1([d; L], [y; y(1)], si);
-    trk.x = xx; trk.y = yy; trk.s = si; trk.L = L;
-end
-
-function res = run_robot(mode, trk, rb, halfW, Tsim)
-    dt = 0.002;  N = round(Tsim/dt);
-    % start on the line, at the middle of the bottom straight, heading +x
-    [~, i0] = min(hypot(trk.x - 0, trk.y + 0.7));
-    x = trk.x(i0); y = trk.y(i0);
-    th = atan2(trk.y(i0+1) - trk.y(i0), trk.x(i0+1) - trk.x(i0));
+function res = run_robot(mode, trk, rb, pose0, Tctrl, dt, Tsim)
+    clear lfr_controller                       % reset the controller's memory
+    N = round(Tsim/dt);  nCtrl = round(Tctrl/dt);
+    x = pose0(1); y = pose0(2); th = pose0(3);
     vl = 0; vr = 0; pwmL = 0; pwmR = 0;
-    % sketch loop: delay(50) + 8 analogRead (~0.9 ms) + Serial.println at
-    % 9600 baud (up to 10 characters ~ 10 ms) -> about 60 ms per loop
-    Tctrl = 0.060;  if strcmp(mode, 'pid'), Tctrl = 0.010; end
-    nCtrl = round(Tctrl/dt);
-    Kp = 40; Kd = 1.2; Ki = 0; base = 150; ePrev = 0; eInt = 0; lastSeen = 0; lastTurn = 1;
     nLog = 10; M = floor(N/nLog);
     res.t = zeros(M,1); res.x = res.t; res.y = res.t; res.err = res.t; res.v = res.t;
-    progress = 0; lastIdx = i0; stopped = 0; m = 0;
+    [~, lastIdx] = min(hypot(trk.x - x, trk.y - y));
+    progress = 0; stopped = 0; m = 0;
     for k = 1:N
         if mod(k-1, nCtrl) == 0
-            % --- read the 8 IR sensors (analogRead-like, line = low) ---
-            sxw = x + rb.sx*cos(th) - rb.sy*sin(th);
-            syw = y + rb.sx*sin(th) + rb.sy*cos(th);
-            val = zeros(1,8);
-            for i = 1:8
-                dmin = min(hypot(trk.x - sxw(i), trk.y - syw(i)));
-                cover = min(1, max(0, (halfW + 0.003 - dmin)/0.006));   % partial cover at the edge
-                val(i) = 900 - 700*cover + 15*randn;
-            end
-            onLine = val < 500;                       % same threshold as the sketch
-            if strcmp(mode, 'fixed')
-                pattern = sum(onLine .* 2.^(0:7));
-                if bitand(pattern, bin2dec('11000000'))
-                    pwmL = -120; pwmR = 120; lastTurn = 1;   % far left: pivot left
-                elseif bitand(pattern, bin2dec('00000011'))
-                    pwmL = 120;  pwmR = -120; lastTurn = -1; % far right: pivot right
-                elseif bitand(pattern, bin2dec('00100000'))
-                    pwmL = 80;   pwmR = 150;  lastTurn = 1;  % slightly left: gentle turn
-                elseif bitand(pattern, bin2dec('00000100'))
-                    pwmL = 150;  pwmR = 80;   lastTurn = -1; % slightly right: gentle turn
-                elseif bitand(pattern, bin2dec('00011000'))
-                    pwmL = 150;  pwmR = 150;                % either centre sensor: forward
-                else
-                    pwmL = -120*lastTurn; pwmR = 120*lastTurn;  % lost: keep turning to last side
-                end
-            elseif strcmp(mode, 'original')
-                pattern = sum(onLine .* 2.^(0:7));
-                if pattern == bin2dec('00011000')
-                    pwmL = 150;  pwmR = 150;            % forward()
-                elseif bitand(pattern, bin2dec('11100000'))
-                    pwmL = -120; pwmR = 120;            % turnLeft(): pivot
-                elseif bitand(pattern, bin2dec('00000111'))
-                    pwmL = 120;  pwmR = -120;           % turnRight(): pivot
-                else
-                    pwmL = 0;    pwmR = 0;              % stopMotors()
-                end
-            else
-                w = max(0, 900 - val);                  % darkness weight per sensor
-                if sum(w) > 150
-                    e = sum(w .* rb.sy)/sum(w) / rb.pitch;   % line position, sensor units (+ = left)
-                    lastSeen = sign(e);
-                else
-                    e = 4.5*lastSeen;                   % lost: keep turning toward last side
-                end
-                eInt = eInt + e*Tctrl;
-                u = Kp*e + Kd*(e - ePrev)/Tctrl + Ki*eInt;
-                ePrev = e;
-                pwmL = max(-255, min(255, base - u));
-                pwmR = max(-255, min(255, base + u));
-            end
+            val = lfr_sensors([x y th], trk.x, trk.y, rb);      % read the 8 IR sensors
+            [pwmL, pwmR] = lfr_controller(val, mode, Tctrl, rb); % one pass of loop()
         end
-        % --- motors (first-order lag) and differential-drive kinematics ---
-        vl = vl + dt/rb.tau * (rb.vmax*pwmL/255 - vl);
-        vr = vr + dt/rb.tau * (rb.vmax*pwmR/255 - vr);
-        if abs(pwmL) < 60, vl = vl * (1 - dt/0.03); end   % below ~60 PWM the motor stalls
-        if abs(pwmR) < 60, vr = vr * (1 - dt/0.03); end
+        % --- motors (first-order lag, stall below ~60 PWM) and differential drive ---
+        vl = vl + dt*((rb.vmax*pwmL/255 - vl)/rb.tau - (abs(pwmL) < rb.stall)*vl/rb.tstall);
+        vr = vr + dt*((rb.vmax*pwmR/255 - vr)/rb.tau - (abs(pwmR) < rb.stall)*vr/rb.tstall);
         v  = (vl + vr)/2;  om = (vr - vl)/rb.B;
         x  = x + v*cos(th)*dt;  y = y + v*sin(th)*dt;  th = th + om*dt;
         % progress along the track (search near the last index)
